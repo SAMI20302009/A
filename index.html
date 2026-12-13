@@ -1022,6 +1022,197 @@ function draw() {
   }
   drawArrow(state.lastEval ? state.lastEval.best : null);
 }
+// ==========================================
+// جسر ربط محرك Stockfish الحقيقي بالواجهة
+// ==========================================
+function boardToFEN(s) {
+  let fen = '';
+  for (let r = 0; r < 8; r++) {
+    let empty = 0;
+    for (let c = 0; c < 8; c++) {
+      let p = at(s.board, r, c);
+      if (!p) { empty++; }
+      else {
+        if (empty > 0) { fen += empty; empty = 0; }
+        let ch = p.charAt(1);
+        if (ch === 'C' || ch === 'A') ch = 'Q';
+        fen += p.charAt(0) === 'w' ? ch.toUpperCase() : ch.toLowerCase();
+      }
+    }
+    if (empty > 0) fen += empty;
+    if (r < 7) fen += '/';
+  }
+  fen += ' ' + s.turn + ' ';
+  let cs = '';
+  if (s.castle.wK) cs += 'K';
+  if (s.castle.wQ) cs += 'Q';
+  if (s.castle.bK) cs += 'k';
+  if (s.castle.bQ) cs += 'q';
+  fen += (cs || '-') + ' ';
+  const files = 'abcdefgh';
+  fen += s.ep ? (files.charAt(s.ep.c) + (8 - s.ep.r)) : '-';
+  fen += ' 0 ' + (Math.floor((s.moveCount || 0) / 2) + 1);
+  return fen;
+}
+
+function uciToMoveObj(uci) {
+  if (!uci || uci.length < 4) return null;
+  const files = 'abcdefgh';
+  let fc = files.indexOf(uci.charAt(0));
+  let fr = 8 - parseInt(uci.charAt(1));
+  let tc = files.indexOf(uci.charAt(2));
+  let tr = 8 - parseInt(uci.charAt(3));
+  if (fc < 0 || tc < 0 || isNaN(fr) || isNaN(tr)) return null;
+  return { fr: fr, fc: fc, tr: tr, tc: tc };
+}
+
+let sfWorker = null;
+let sfReady = false;
+let sfTask = null;
+let sfPV1 = 0;
+let sfPV2 = null;
+
+try {
+  sfWorker = new Worker("stockfish-19-asm.js");
+  sfWorker.postMessage("uci");
+  sfWorker.postMessage("setoption name MultiPV value 2");
+
+  sfWorker.onmessage = function(event) {
+    const line = event.data;
+    if (line === "uciok") { sfReady = true; return; }
+    if (!sfTask) return;
+
+    if (line.includes("score cp") || line.includes("score mate")) {
+      let pvMatch = line.match(/multipv (\d+)/);
+      let pvNum = pvMatch ? parseInt(pvMatch[1]) : 1;
+      let cpVal = 0;
+      let mateMatch = line.match(/score mate (-?\d+)/);
+      if (mateMatch) {
+        let mIn = parseInt(mateMatch[1]);
+        cpVal = mIn > 0 ? 95000 : -95000;
+      } else {
+        let cpMatch = line.match(/score cp (-?\d+)/);
+        if (cpMatch) cpVal = parseInt(cpMatch[1]);
+      }
+      if (pvNum === 1) sfPV1 = cpVal;
+      else if (pvNum === 2) sfPV2 = cpVal;
+    }
+
+    if (line.startsWith("bestmove")) {
+      const bmStr = line.split(" ")[1];
+      if (sfTask.step === "pre") {
+        // انتهى تحليل ما قبل النقلة، نبدأ الآن تحليل ما بعد النقلة
+        sfTask.pBeforeCp = sfPV1;
+        sfTask.pBestCp = sfPV1;
+        sfTask.pSecondCp = sfPV2 !== null ? sfPV2 : sfPV1;
+        sfTask.bestUci = bmStr;
+        sfTask.step = "post";
+        sfPV1 = 0; sfPV2 = null;
+        sfWorker.postMessage("position fen " + sfTask.postFen);
+        sfWorker.postMessage("go depth 11");
+      } else if (sfTask.step === "post") {
+        // التقييم من منظور الخصم بعد النقلة، نعكسه ليكون من منظور اللاعب
+        let playedCp = -sfPV1;
+        finalizeSFAnalysis(sfTask, playedCp);
+        sfTask = null;
+      }
+    }
+  };
+} catch (e) {
+  console.log("Stockfish fallback to built-in engine:", e);
+}
+
+function finalizeSFAnalysis(task, playedCp) {
+  const { prevS, m, nextS, histIdx, pBeforeCp, pBestCp, pSecondCp, bestUci } = task;
+  const mover = prevS.turn;
+  const opp = mover === 'w' ? 'b' : 'w';
+  const moverName = mover === 'w' ? 'الأبيض' : (mode === 'bot' ? 'الروبوت' : 'الأسود');
+
+  let pBefore = cpToWinProb(pBeforeCp);
+  let pBest = cpToWinProb(pBestCp);
+  let pSecond = cpToWinProb(pSecondCp);
+  let pPlayed = cpToWinProb(playedCp);
+
+  let dp = Math.max(0, pBest - pPlayed);
+  let gapToSecond = Math.max(0, pBest - pSecond);
+
+  let lgsCount = getLegals(prevS, mover).length;
+  let isBook = (variant === 'classic' && prevS.moveCount < 6 && dp <= 0.035);
+  let isForced = (lgsCount === 1);
+  let isSacrifice = detectSacrifice(prevS, m, nextS, opp);
+  let oppBlundered = prevS.lastEval && (prevS.lastEval.symbol === '؟' || prevS.lastEval.symbol === '؟؟');
+
+  let symbol = '✓', label = 'جيدة (Good)', color = '#65a30d';
+  if (isBook) {
+    symbol = '📖'; label = 'كتابية (Book)'; color = '#a88865';
+  } else if (isForced) {
+    symbol = '➔'; label = 'إجبارية (Forced)'; color = '#64748b';
+  } else if (isSacrifice && dp <= 0.02 && pBefore >= 0.25 && pBefore <= 0.85 && gapToSecond >= 0.05) {
+    symbol = '!!'; label = 'رائعة (Brilliant)'; color = '#06b6d4';
+  } else if (dp <= 0.02 && gapToSecond >= 0.15) {
+    symbol = '!'; label = 'عظيمة (Great)'; color = '#2563eb';
+  } else if (oppBlundered && dp >= 0.15 && pPlayed >= 0.45) {
+    symbol = '✕'; label = 'فرصة ضائعة (Miss)'; color = '#f97316';
+  } else if (dp <= 0.005) {
+    symbol = '★'; label = 'أفضل نقلة (Best)'; color = '#16a34a';
+  } else if (dp <= 0.02) {
+    symbol = '👍'; label = 'ممتازة (Excellent)'; color = '#22c55e';
+  } else if (dp <= 0.05) {
+    symbol = '✓'; label = 'جيدة (Good)'; color = '#65a30d';
+  } else if (dp <= 0.10) {
+    symbol = '؟!'; label = 'غير دقيقة (Inaccuracy)'; color = '#eab308';
+  } else if (dp <= 0.20) {
+    symbol = '؟'; label = 'خطأ (Mistake)'; color = '#ea580c';
+  } else {
+    symbol = '؟؟'; label = 'خطأ فادح (Blunder)'; color = '#dc2626';
+  }
+
+  let whiteCp = mover === 'w' ? playedCp : -playedCp;
+  let whiteProb = cpToWinProb(whiteCp);
+  let bmObj = uciToMoveObj(bestUci);
+  let showArrow = bmObj && !m.drop && (bmObj.fr !== m.fr || bmObj.fc !== m.fc || bmObj.tr !== m.tr || bmObj.tc !== m.tc);
+
+  let an = {
+    r: m.tr, c: m.tc, symbol, label, color, mover, moverName,
+    cp: whiteCp, whiteProb, dp, best: showArrow ? bmObj : null
+  };
+
+  if (historyList[histIdx]) {
+    historyList[histIdx].analysis = an;
+    historyList[histIdx].state.lastEval = an;
+  }
+  if (viewIdx === histIdx) {
+    state.lastEval = an;
+    showAnalysisUI(an);
+    draw();
+  }
+  if (reviewActive) calcAccuracy();
+}
+
+// ربط الدالة الأساسية بتشغيل Stockfish تلقائياً
+const _origExec = exec;
+exec = function(m) {
+  let prevS = clone(state);
+  _origExec(m);
+  let histIdx = historyList.length - 1;
+  const standardVariants = ['classic', '960', 'koth', '3check'];
+  if (sfWorker && sfReady && standardVariants.includes(variant)) {
+    sfWorker.postMessage("stop");
+    sfPV1 = 0; sfPV2 = null;
+    sfTask = {
+      step: "pre",
+      prevS: prevS,
+      m: m,
+      nextS: clone(state),
+      histIdx: histIdx,
+      postFen: boardToFEN(state)
+    };
+    document.getElementById('eval-text').textContent = '⏳ Stockfish يحلل النقلة...';
+    sfWorker.postMessage("position fen " + boardToFEN(prevS));
+    sfWorker.postMessage("go depth 11");
+  }
+};
 </script>
 </body>
 </html>
+

@@ -1023,7 +1023,7 @@ function draw() {
   drawArrow(state.lastEval ? state.lastEval.best : null);
 }
 // ==========================================
-// جسر ربط محرك Stockfish الحقيقي بالواجهة
+// جسر ربط محرك Stockfish الحقيقي (نظام الطابور الدقيق)
 // ==========================================
 function boardToFEN(s) {
   let fen = '';
@@ -1068,9 +1068,19 @@ function uciToMoveObj(uci) {
 
 let sfWorker = null;
 let sfReady = false;
-let sfTask = null;
+let sfQueue = [];
+let sfCurrent = null;
 let sfPV1 = 0;
 let sfPV2 = null;
+
+function processNextSF() {
+  if (!sfReady || sfCurrent || sfQueue.length === 0) return;
+  sfCurrent = sfQueue.shift();
+  sfPV1 = 0;
+  sfPV2 = null;
+  sfWorker.postMessage("position fen " + sfCurrent.preFen);
+  sfWorker.postMessage("go depth 12");
+}
 
 try {
   sfWorker = new Worker("stockfish-19-asm.js");
@@ -1079,8 +1089,12 @@ try {
 
   sfWorker.onmessage = function(event) {
     const line = event.data;
-    if (line === "uciok") { sfReady = true; return; }
-    if (!sfTask) return;
+    if (line === "uciok") {
+      sfReady = true;
+      processNextSF();
+      return;
+    }
+    if (!sfCurrent) return;
 
     if (line.includes("score cp") || line.includes("score mate")) {
       let pvMatch = line.match(/multipv (\d+)/);
@@ -1100,26 +1114,26 @@ try {
 
     if (line.startsWith("bestmove")) {
       const bmStr = line.split(" ")[1];
-      if (sfTask.step === "pre") {
-        // انتهى تحليل ما قبل النقلة، نبدأ الآن تحليل ما بعد النقلة
-        sfTask.pBeforeCp = sfPV1;
-        sfTask.pBestCp = sfPV1;
-        sfTask.pSecondCp = sfPV2 !== null ? sfPV2 : sfPV1;
-        sfTask.bestUci = bmStr;
-        sfTask.step = "post";
-        sfPV1 = 0; sfPV2 = null;
-        sfWorker.postMessage("position fen " + sfTask.postFen);
-        sfWorker.postMessage("go depth 11");
-      } else if (sfTask.step === "post") {
-        // التقييم من منظور الخصم بعد النقلة، نعكسه ليكون من منظور اللاعب
+      if (sfCurrent.step === "pre") {
+        sfCurrent.pBeforeCp = sfPV1;
+        sfCurrent.pBestCp = sfPV1;
+        sfCurrent.pSecondCp = sfPV2 !== null ? sfPV2 : sfPV1;
+        sfCurrent.bestUci = bmStr;
+        sfCurrent.step = "post";
+        sfPV1 = 0;
+        sfPV2 = null;
+        sfWorker.postMessage("position fen " + sfCurrent.postFen);
+        sfWorker.postMessage("go depth 12");
+      } else if (sfCurrent.step === "post") {
         let playedCp = -sfPV1;
-        finalizeSFAnalysis(sfTask, playedCp);
-        sfTask = null;
+        finalizeSFAnalysis(sfCurrent, playedCp);
+        sfCurrent = null;
+        processNextSF();
       }
     }
   };
 } catch (e) {
-  console.log("Stockfish fallback to built-in engine:", e);
+  console.log("Stockfish fallback:", e);
 }
 
 function finalizeSFAnalysis(task, playedCp) {
@@ -1137,31 +1151,33 @@ function finalizeSFAnalysis(task, playedCp) {
   let gapToSecond = Math.max(0, pBest - pSecond);
 
   let lgsCount = getLegals(prevS, mover).length;
-  let isBook = (variant === 'classic' && prevS.moveCount < 6 && dp <= 0.035);
+  // اعتبار أول 8 نقلات كتابية إذا كانت ضمن هامش التوازن الافتتاحي
+  let isBook = (variant === 'classic' && prevS.moveCount < 8 && dp <= 0.045 && Math.abs(playedCp) < 120);
   let isForced = (lgsCount === 1);
   let isSacrifice = detectSacrifice(prevS, m, nextS, opp);
-  let oppBlundered = prevS.lastEval && (prevS.lastEval.symbol === '؟' || prevS.lastEval.symbol === '؟؟');
+  let prevAn = histIdx > 1 && historyList[histIdx - 1] ? historyList[histIdx - 1].analysis : null;
+  let oppBlundered = prevAn && (prevAn.symbol === '؟' || prevAn.symbol === '؟؟');
 
   let symbol = '✓', label = 'جيدة (Good)', color = '#65a30d';
   if (isBook) {
     symbol = '📖'; label = 'كتابية (Book)'; color = '#a88865';
   } else if (isForced) {
     symbol = '➔'; label = 'إجبارية (Forced)'; color = '#64748b';
-  } else if (isSacrifice && dp <= 0.02 && pBefore >= 0.25 && pBefore <= 0.85 && gapToSecond >= 0.05) {
+  } else if (isSacrifice && dp <= 0.025 && pBefore >= 0.25 && pBefore <= 0.85 && gapToSecond >= 0.05) {
     symbol = '!!'; label = 'رائعة (Brilliant)'; color = '#06b6d4';
   } else if (dp <= 0.02 && gapToSecond >= 0.15) {
     symbol = '!'; label = 'عظيمة (Great)'; color = '#2563eb';
   } else if (oppBlundered && dp >= 0.15 && pPlayed >= 0.45) {
     symbol = '✕'; label = 'فرصة ضائعة (Miss)'; color = '#f97316';
-  } else if (dp <= 0.005) {
+  } else if (dp <= 0.008) {
     symbol = '★'; label = 'أفضل نقلة (Best)'; color = '#16a34a';
-  } else if (dp <= 0.02) {
+  } else if (dp <= 0.025) {
     symbol = '👍'; label = 'ممتازة (Excellent)'; color = '#22c55e';
-  } else if (dp <= 0.05) {
+  } else if (dp <= 0.055) {
     symbol = '✓'; label = 'جيدة (Good)'; color = '#65a30d';
-  } else if (dp <= 0.10) {
+  } else if (dp <= 0.11) {
     symbol = '؟!'; label = 'غير دقيقة (Inaccuracy)'; color = '#eab308';
-  } else if (dp <= 0.20) {
+  } else if (dp <= 0.21) {
     symbol = '؟'; label = 'خطأ (Mistake)'; color = '#ea580c';
   } else {
     symbol = '؟؟'; label = 'خطأ فادح (Blunder)'; color = '#dc2626';
@@ -1189,27 +1205,37 @@ function finalizeSFAnalysis(task, playedCp) {
   if (reviewActive) calcAccuracy();
 }
 
-// ربط الدالة الأساسية بتشغيل Stockfish تلقائياً
+// منع إظهار تقييم العمق 1 المؤقت أثناء عمل Stockfish وإضافة كل نقلة للطابور
 const _origExec = exec;
 exec = function(m) {
   let prevS = clone(state);
+  const standardVariants = ['classic', '960', 'koth', '3check'];
+  const useSF = sfWorker && standardVariants.includes(variant);
+
   _origExec(m);
   let histIdx = historyList.length - 1;
-  const standardVariants = ['classic', '960', 'koth', '3check'];
-  if (sfWorker && sfReady && standardVariants.includes(variant)) {
-    sfWorker.postMessage("stop");
-    sfPV1 = 0; sfPV2 = null;
-    sfTask = {
+
+  if (useSF) {
+    // إخفاء شارة العمق 1 المؤقتة حتى ينتهي Stockfish من تحليل هذه النقلة
+    state.lastEval = null;
+    if (historyList[histIdx]) {
+      historyList[histIdx].analysis = null;
+      historyList[histIdx].state.lastEval = null;
+    }
+    document.getElementById('eval-text').textContent = '⏳ Stockfish يحلل النقلة...';
+    document.getElementById('eval-badge').innerHTML = '';
+    draw();
+
+    sfQueue.push({
       step: "pre",
       prevS: prevS,
       m: m,
       nextS: clone(state),
       histIdx: histIdx,
+      preFen: boardToFEN(prevS),
       postFen: boardToFEN(state)
-    };
-    document.getElementById('eval-text').textContent = '⏳ Stockfish يحلل النقلة...';
-    sfWorker.postMessage("position fen " + boardToFEN(prevS));
-    sfWorker.postMessage("go depth 11");
+    });
+    processNextSF();
   }
 };
 </script>
